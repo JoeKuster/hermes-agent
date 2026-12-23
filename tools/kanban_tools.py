@@ -604,32 +604,13 @@ def heartbeat_current_worker_from_env() -> bool:
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
-            ops: tuple[tuple[str, Callable[[], Any]], ...] = (
-                ("heartbeat_claim", lambda: kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))),
-                ("heartbeat_worker", lambda: kbd.heartbeat_worker(conn, tid, note=None, expected_run_id=_worker_run_id(tid))),
-            )
-            succeeded = True
-            for op, call_op in ops:
-                try:
-                    succeeded = bool(call_op()) and succeeded
-                except PermissionError as exc:
-                    # The board fence rejected the worker's own liveness write: this process
-                    # inherited HERMES_DELEGATED_CHILD_CONTEXT next to HERMES_KANBAN_TASK, so it is
-                    # a delegate descendant, not the dispatcher's worker (kanban_complete refuses
-                    # too). Loud once: at DEBUG the board just showed a worker that never beats.
-                    succeeded = False
-                    if not _auto_heartbeat_fence_warned:
-                        _auto_heartbeat_fence_warned = True
-                        logger.warning(
-                            "kanban auto-heartbeat for task %s refused (%s): this process carries "
-                            "HERMES_DELEGATED_CHILD_CONTEXT together with HERMES_KANBAN_TASK, so the board "
-                            "treats it as a delegate_task descendant and its claim will not be extended by "
-                            "activity. Only the dispatcher's own spawn grants worker scope; do not copy a "
-                            "worker's environment into a hand-launched process.", tid, exc)
-                except Exception:
-                    logger.debug("auto-heartbeat: %s failed", op, exc_info=True)
-                    succeeded = False
-        return succeeded
+            return kbd.heartbeat_worker(conn, tid, expected_run_id=_worker_run_id(tid),
+                                        claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))
+    except PermissionError:
+        if not _auto_heartbeat_fence_warned:
+            _auto_heartbeat_fence_warned = True
+            logger.warning("Worker context refused for automatic heartbeat")
+        return False
     except Exception:
         logger.debug("auto-heartbeat: bridge failed", exc_info=True)
         return False
@@ -969,11 +950,9 @@ def _handle_heartbeat(args: dict, **kw) -> str:
     tid = _worker_guard("kanban_heartbeat", args)
     from hermes_cli import kanban_db_dispatch as kbd
     with _board(args.get("board")) as (kb, conn):
-        # The dispatcher pins HERMES_KANBAN_CLAIM_LOCK at spawn; the default
-        # claimer covers locally-driven workers that bypassed the dispatcher.
-        kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))
-        ok = kbd.heartbeat_worker(
-            conn, tid, note=args.get("note"), expected_run_id=_worker_run_id(tid))
+        ok = kbd.heartbeat_worker(conn, tid, note=args.get("note"),
+                                  expected_run_id=_worker_run_id(tid),
+                                  claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))
         _check(ok, f"could not heartbeat {tid} (unknown id or not running)")
         return _ok(task_id=tid)
 
