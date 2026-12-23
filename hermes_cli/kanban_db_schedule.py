@@ -169,6 +169,7 @@ def schedule_task(
 
     deadline = resolve_deadline(reason, until)
     with _kb.write_txn(conn):
+        _kb.check_target(conn, task_id, expected_run_id)
         params: list[Any] = [deadline, task_id]
         sql = """
             UPDATE tasks

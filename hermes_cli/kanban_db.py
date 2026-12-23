@@ -27,6 +27,7 @@ import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
+from hermes_cli.kanban_ownership import check_target, require_run, Refusal
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
@@ -2007,53 +2008,59 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
-    promoted = 0
     with write_txn(conn):
-        # Before the todo scan so a wake landing in ``todo`` is promoted this call.
-        promoted += wake_due_scheduled(conn, int(time.time()))
-        todo_rows = conn.execute(
-            "SELECT id, status, consecutive_failures, max_retries "
-            "FROM tasks WHERE status IN ('todo', 'blocked')"
+        return _promote_locked(conn, failure_limit)
+
+
+def _promote_locked(conn, failure_limit):
+    if not conn.in_transaction:
+        raise RuntimeError("promotion requires the writer transaction")
+    promoted = 0
+    # Before the todo scan so a wake landing in ``todo`` is promoted this call.
+    promoted += wake_due_scheduled(conn, int(time.time()))
+    todo_rows = conn.execute(
+        "SELECT id, status, consecutive_failures, max_retries "
+        "FROM tasks WHERE status IN ('todo', 'blocked')"
+    ).fetchall()
+    for row in todo_rows:
+        task_id = row["id"]
+        cur_status = row["status"]
+        if cur_status == "blocked" and _has_sticky_block(conn, task_id):
+            # Explicit human-intervention block; only ``unblock_task`` may exit it.
+            continue
+        parents = conn.execute(
+            "SELECT t.status FROM tasks t "
+            "JOIN task_links l ON l.parent_id = t.id "
+            "WHERE l.child_id = ?", (task_id,),
         ).fetchall()
-        for row in todo_rows:
-            task_id = row["id"]
-            cur_status = row["status"]
-            if cur_status == "blocked" and _has_sticky_block(conn, task_id):
-                # Explicit human-intervention block; only ``unblock_task`` may exit it.
-                continue
-            parents = conn.execute(
-                "SELECT t.status FROM tasks t "
-                "JOIN task_links l ON l.parent_id = t.id "
-                "WHERE l.child_id = ?", (task_id,),
-            ).fetchall()
-            if all(p["status"] in ("done", "archived") for p in parents):
-                resume_status = _resume_status_from_events(conn, task_id)
-                if cur_status == "blocked":
-                    # At the breaker limit, no auto-recovery (else block ->
-                    # recover -> respawn -> exhaust -> block forever). The
-                    # counter is preserved so it accumulates across cycles.
-                    failures = int(row["consecutive_failures"] or 0)
-                    task_limit = row["max_retries"]
-                    effective_limit = (
-                        int(task_limit) if task_limit is not None
-                        else int(failure_limit)
-                    )
-                    if failures >= effective_limit:
-                        continue
-                    conn.execute(
-                        "UPDATE tasks SET status = ? "
-                        "WHERE id = ? AND status = 'blocked'", (resume_status, task_id),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE tasks SET status = ? WHERE id = ? AND status = 'todo'",
-                        (resume_status, task_id),
-                    )
-                _append_event(
-                    conn, task_id, "promoted",
-                    {"status": resume_status} if resume_status != "ready" else None,
+        if all(p["status"] in ("done", "archived") for p in parents):
+            resume_status = _resume_status_from_events(conn, task_id)
+            if cur_status == "blocked":
+                # At the breaker limit, no auto-recovery (else block ->
+                # recover -> respawn -> exhaust -> block forever). The
+                # counter is preserved so it accumulates across cycles.
+                failures = int(row["consecutive_failures"] or 0)
+                task_limit = row["max_retries"]
+                effective_limit = (
+                    int(task_limit) if task_limit is not None
+                    else int(failure_limit)
                 )
-                promoted += 1
+                if failures >= effective_limit:
+                    continue
+                conn.execute(
+                    "UPDATE tasks SET status = ? "
+                    "WHERE id = ? AND status = 'blocked'", (resume_status, task_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tasks SET status = ? WHERE id = ? AND status = 'todo'",
+                    (resume_status, task_id),
+                )
+            _append_event(
+                conn, task_id, "promoted",
+                {"status": resume_status} if resume_status != "ready" else None,
+            )
+            promoted += 1
     return promoted
 
 
@@ -2252,28 +2259,12 @@ def goal_run_status(
 
 def heartbeat_claim(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None,
+    claimer: Optional[str] = None, expected_run_id: Optional[int] = None,
 ) -> bool:
-    """Extend a running claim; True if we still own it."""
-    expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
-    lock = claimer or _claimer_id()
-    with write_txn(conn):
-        cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, task_id, lock),
-        )
-        if cur.rowcount != 1:
-            return False
-        _extend_run_claim(conn, task_id, expires)
-        return True
-
-
-def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> Optional[int]:
-    """Mirror a task claim extension onto its active run row; returns that run id."""
-    run_id = _current_run_id(conn, task_id)
-    if run_id is not None:
-        conn.execute("UPDATE task_runs SET claim_expires = ? WHERE id = ?", (expires, run_id))
-    return run_id
+    """A lock by itself is not a run identity. All renewal goes through one transaction."""
+    from hermes_cli.kanban_db_dispatch import heartbeat_worker
+    return heartbeat_worker(conn, task_id, expected_run_id=expected_run_id,
+                            claimer=claimer, ttl_seconds=ttl_seconds)
 
 
 def release_stale_claims(
@@ -2405,8 +2396,7 @@ def _record_reclaim(
 
 
 def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: int) -> None:
-    """TTL-expired claim whose host-local worker is alive: extend instead of
-    reclaiming (``claim_extended`` event). CAS on the same expired lock so a
+    """Delay reassignment without renewing an expired worker lease (``claim_extended`` event). CAS on the same expired lock so a
     concurrent reclaimer wins cleanly."""
     new_expires = now + _resolve_claim_ttl_seconds()
     with write_txn(conn):
@@ -2419,7 +2409,8 @@ def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: in
         )
         if cur.rowcount != 1:
             return
-        run_id = _extend_run_claim(conn, row["id"], new_expires)
+        # Dispatcher grace only. The expired run must never regain write access.
+        run_id = _current_run_id(conn, row["id"])
         _append_event(
             conn, row["id"], "claim_extended",
             {
@@ -2637,6 +2628,7 @@ def complete_task(
     if acceptance is False:
         return False
     with write_txn(conn):
+        check_target(conn, task_id, expected_run_id)
         # Hard invariant even for human review approval: a parent may have
         # reopened while this task waited.
         if not _parents_satisfied(conn, task_id):
@@ -2695,10 +2687,10 @@ def complete_task(
             _completed_event_payload(result, event_summary, verified_cards, metadata),
             run_id=run_id,
         )
-    _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
-    # Success wipes the breaker counter (history stays on the event log).
-    _clear_failure_counter(conn, task_id)
-    recompute_ready(conn)  # separate txn so children see ``done``
+        # Do not start another worker transaction once this run is terminal.
+        _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
+        conn.execute("UPDATE tasks SET consecutive_failures=0, last_failure_error=NULL WHERE id=?", (task_id,))
+        _promote_locked(conn, DEFAULT_FAILURE_LIMIT)
     _cleanup_workspace(conn, task_id)
     _done_task = get_task(conn, task_id)
     if fire_lifecycle_hook:
@@ -2826,19 +2818,16 @@ def _flag_phantom_prose_refs(
     conn: sqlite3.Connection, task_id: str, run_id: Optional[int],
     summary: Optional[str], result: Optional[str], verified_cards: list[str],
 ) -> None:
-    """Advisory post-commit scan of summary+result for unresolvable ``t_<hex>``
-    references; emits ``suspected_hallucinated_references`` in its own txn so
-    the completion is already durable. Never blocks."""
+    """Advisory scan inside the original completion transaction."""
     scan_text = " ".join(filter(None, [summary, result]))
     if not scan_text:
         return
     phantom_refs = [p for p in _scan_prose_for_phantom_ids(conn, scan_text) if p not in set(verified_cards)]
     if phantom_refs:
-        with write_txn(conn):
-            _append_event(
-                conn, task_id, "suspected_hallucinated_references",
-                {"phantom_refs": phantom_refs, "source": "completion_summary"}, run_id=run_id,
-            )
+        _append_event(
+            conn, task_id, "suspected_hallucinated_references",
+            {"phantom_refs": phantom_refs, "source": "completion_summary"}, run_id=run_id,
+        )
 
 
 def _merge_completion_prose_artifacts(
@@ -3105,6 +3094,7 @@ def block_task(
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
     with write_txn(conn):
+        check_target(conn, task_id, expected_run_id)
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -3256,6 +3246,7 @@ def request_review(
     staged_copies: list[Path] = []
     try:
         with write_txn(conn):
+            check_target(conn, task_id, expected_run_id)
             if not _parents_satisfied(conn, task_id):
                 return _ret(False, "parent dependencies are not satisfied")
             trow = conn.execute(
@@ -3378,6 +3369,7 @@ def request_changes(
         return False, "reason is required"
 
     with write_txn(conn):
+        check_target(conn, task_id, expected_run_id)
         task_row = conn.execute(
             "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()

@@ -22,6 +22,7 @@ from agent.deadline import poll_until
 from hermes_cli.kanban_db_schedule import backfill_scheduled_deadlines
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from pathlib import Path
+from hermes_cli.kanban_ownership import worker_lease
 from typing import Any
 from typing import Optional
 
@@ -1311,6 +1312,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         savepoint = f"hermes_nested_{secrets.token_hex(8)}"
         conn.execute(f"SAVEPOINT {savepoint}")
         try:
+            worker_lease(conn, _main_db_file(conn))
             yield conn
         except Exception:
             with contextlib.suppress(sqlite3.OperationalError):
@@ -1323,6 +1325,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
 
     _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
     try:
+        worker_lease(conn, _main_db_file(conn))
         yield conn
     except Exception:
         # SQLite may already have auto-rolled-back (EIO, contention, corruption);
